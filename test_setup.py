@@ -1,119 +1,80 @@
-"""
-Simple tests to verify bot setup
-"""
-import sys
+"""Verify dependencies and configuration without contacting Telegram."""
+import importlib
 import os
+from pathlib import Path
+import shutil
+import sys
+
 
 def check_python_version():
-    """Check if Python version is 3.11 or higher"""
-    version = sys.version_info
-    if version.major >= 3 and version.minor >= 11:
-        print(f"✅ Python version: {version.major}.{version.minor}.{version.micro}")
-        return True
-    else:
-        print(f"❌ Python version {version.major}.{version.minor} is too old. Need 3.11+")
-        return False
+    ok = sys.version_info >= (3, 11)
+    print(f'{"✅" if ok else "❌"} Python {sys.version.split()[0]} (requires 3.11+)')
+    return ok
+
 
 def check_dependencies():
-    """Check if required dependencies are installed"""
-    required = [
-        'telegram', 'dotenv', 'pymongo', 'ffmpeg',
-        'PIL', 'aiohttp', 'motor', 'pyrogram', 'yt_dlp'
-    ]
-    
     missing = []
-    for module in required:
+    for name in ('telegram', 'dotenv', 'pymongo', 'motor', 'PIL', 'aiohttp', 'cryptography'):
         try:
-            __import__(module)
-            print(f"✅ {module} installed")
+            importlib.import_module(name)
+            print(f'✅ {name}')
         except ImportError:
-            print(f"❌ {module} not installed")
-            missing.append(module)
-    
-    return len(missing) == 0
+            missing.append(name)
+            print(f'❌ {name} — run pip install -r requirements.txt')
+    return not missing
+
 
 def check_ffmpeg():
-    """Check if FFmpeg is installed"""
-    import subprocess
+    ok = True
+    for binary in ('ffmpeg', 'ffprobe'):
+        found = shutil.which(binary)
+        print(f'{"✅" if found else "❌"} {binary}')
+        ok = ok and bool(found)
+    return ok
+
+
+def check_environment():
     try:
-        result = subprocess.run(['ffmpeg', '-version'], 
-                              capture_output=True, text=True)
-        if result.returncode == 0:
-            version = result.stdout.split('\n')[0]
-            print(f"✅ FFmpeg installed: {version}")
-            return True
-    except FileNotFoundError:
-        print("❌ FFmpeg not installed")
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        print('❌ Install python-dotenv first.')
         return False
-
-def check_env_file():
-    """Check if .env file exists and has required variables"""
-    if not os.path.exists('.env'):
-        print("❌ .env file not found")
-        print("   Run: cp .env.example .env")
+    token = os.getenv('BOT_TOKEN', '')
+    ok = bool(token and token != 'your_bot_token_here' and ':' in token)
+    print(f'{"✅" if ok else "❌"} BOT_TOKEN {"configured" if ok else "missing; copy .env.example to .env and set the token"}')
+    # Importing also validates numeric environment settings without displaying credentials.
+    try:
+        from config import Config
+        print(f'✅ Configuration valid; input limit {Config.INPUT_LIMIT // (1024 * 1024)} MB')
+        if Config.PUBLIC_BASE_URL:
+            from services.cloud import portal_configured
+            from utils.security import cipher
+            if (Config.CLOUD_ENCRYPTION_KEY or not Config.ENABLE_WEB_LINKS) and not portal_configured():
+                print('❌ Cloud portal needs an HTTPS origin, encryption key and rclone.')
+                return False
+            if portal_configured():
+                cipher()
+                print('✅ Personal cloud portal prerequisites configured')
+        if Config.ENABLE_WEB_LINKS:
+            from services.web_links import enabled
+            if not enabled():
+                print('❌ Set PUBLIC_BASE_URL to enable HTTPS web links.')
+                return False
+            print('✅ Web link service configured')
+    except (ValueError, OSError):
+        print('❌ Invalid configuration. Check numeric settings and writable download/log paths.')
         return False
-    
-    print("✅ .env file exists")
-    
-    required_vars = ['BOT_TOKEN', 'API_ID', 'API_HASH', 'MONGODB_URI']
-    
-    from dotenv import load_dotenv
-    load_dotenv()
-    
-    missing = []
-    for var in required_vars:
-        value = os.getenv(var)
-        if not value or value == f"your_{var.lower()}_here" or value == "your_api_id" or value == "your_api_hash":
-            print(f"⚠️  {var} not configured")
-            missing.append(var)
-        else:
-            print(f"✅ {var} configured")
-    
-    return len(missing) == 0
+    print('ℹ️ MongoDB connectivity is verified when the bot starts.')
+    return ok
 
-def check_directories():
-    """Check if required directories exist"""
-    dirs = ['downloads', 'uploads', 'logs', 'utils', 'handlers']
-    
-    all_exist = True
-    for dir_name in dirs:
-        if os.path.exists(dir_name):
-            print(f"✅ {dir_name}/ directory exists")
-        else:
-            print(f"❌ {dir_name}/ directory missing")
-            all_exist = False
-    
-    return all_exist
 
 def main():
-    """Run all checks"""
-    print("=" * 50)
-    print("All-in-One Video Editor Bot - Setup Verification")
-    print("=" * 50)
-    print()
-    
-    checks = [
-        ("Python Version", check_python_version),
-        ("Dependencies", check_dependencies),
-        ("FFmpeg", check_ffmpeg),
-        ("Environment File", check_env_file),
-        ("Directories", check_directories),
-    ]
-    
-    results = []
-    for name, check_func in checks:
-        print(f"\n{name}:")
-        print("-" * 50)
-        results.append(check_func())
-    
-    print("\n" + "=" * 50)
-    if all(results):
-        print("✅ All checks passed! You're ready to run the bot.")
-        print("   Run: python bot.py")
-    else:
-        print("❌ Some checks failed. Please fix the issues above.")
-        print("   See SETUP.md for detailed instructions.")
-    print("=" * 50)
+    checks = [check_python_version, check_dependencies, check_ffmpeg, check_environment]
+    passed = [check() for check in checks]
+    print('✅ Ready to start: python bot.py' if all(passed) else '❌ Fix the issues above. See README.md.')
+    return 0 if all(passed) else 1
 
-if __name__ == "__main__":
-    main()
+
+if __name__ == '__main__':
+    sys.exit(main())

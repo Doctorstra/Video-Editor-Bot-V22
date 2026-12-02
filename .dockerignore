@@ -1,0 +1,17 @@
+.env
+.env.*
+.venv
+venv
+.git
+__pycache__
+*.pyc
+downloads
+uploads
+logs
+*.session
+.DS_Store
+*.log
+*.session-journal
+tests
+docs
+.github

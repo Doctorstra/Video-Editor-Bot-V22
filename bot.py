@@ -1,119 +1,159 @@
-"""
-Main bot application
-"""
+"""Video Studio Telegram bot entry point."""
+import asyncio
 import logging
-from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
-    filters, CallbackQueryHandler
-)
+from logging.handlers import RotatingFileHandler
+import shutil
+from telegram import BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats, Update
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError
+from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler,
+                          MessageHandler, CallbackQueryHandler, TypeHandler, InlineQueryHandler,
+                          ChatJoinRequestHandler, filters)
 from config import Config
 from database import db
-from handlers import (
-    start_handler, help_handler, stats_handler, about_handler,
-    broadcast_handler, stats_all_handler, button_handler,
-    compress_handler, trim_handler, merge_handler, rename_handler,
-    encode_handler, screenshot_handler, metadata_handler,
-    extract_audio_handler, extract_subs_handler, add_watermark_handler,
-    storage_handler, video_handler,
-    set_thumbnail_handler, show_thumbnail_handler, delete_thumbnail_handler,
-    photo_handler,
-    archive_handler, extract_handler, download_handler,
-    generate_link_handler, document_handler, done_handler
-)
+import handlers as h
+from handlers.features import (UTILITY_COMMANDS, access_guard, feature_callback,
+                               inline_handler, join_request_handler)
+from handlers.archive_handlers import archive_list_handler
+from services.account_portal import start_portal, stop_portal
 
-# Configure logging
 logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO,
-    handlers=[
-        logging.FileHandler('logs/bot.log'),
-        logging.StreamHandler()
-    ]
-)
-
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO,
+    handlers=[RotatingFileHandler('logs/bot.log', maxBytes=5_000_000, backupCount=3), logging.StreamHandler()])
+# HTTP request URLs contain the bot token. Keep them out of routine logs.
+logging.getLogger('httpx').setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
+COMMANDS = {
+    'start': (h.start_handler, 'Welcome and quick start'),
+    'menu': (h.menu_handler, 'Browse all editing tools'),
+    'help': (h.help_handler, 'Examples and supported formats'),
+    'cancel': (h.cancel_handler, 'Cancel a prompt or running job'),
+    'status': (h.status_handler, 'Check the current job'),
+    'settings': (h.settings_handler, 'Save your preferences'),
+    'compress': (h.compress_handler, 'Compress with Fast or HEVC'),
+    'trim': (h.trim_handler, 'Trim by start time and duration'),
+    'merge': (h.merge_handler, 'Merge matching videos'),
+    'rename': (h.rename_handler, 'Rename a file'),
+    'encode': (h.encode_handler, 'Convert to MP4, MKV, MOV or AVI'),
+    'resize': (h.resize_handler, 'Resize to 480p, 720p or 1080p'),
+    'rotate': (h.rotate_handler, 'Rotate a video'),
+    'mute': (h.mute_handler, 'Remove audio'),
+    'screenshot': (h.screenshot_handler, 'Capture a frame'),
+    'metadata': (h.metadata_handler, 'View video details'),
+    'extract_audio': (h.extract_audio_handler, 'Extract MP3, FLAC or WAV audio'),
+    'extract_subs': (h.extract_subs_handler, 'Extract embedded text subtitles'),
+    'add_audio': (h.add_audio_handler, 'Replace a video audio track'),
+    'add_subs': (h.add_subs_handler, 'Add switchable subtitles'),
+    'add_watermark': (h.add_watermark_handler, 'Add a watermark image'),
+    'archive': (h.archive_handler, 'Create ZIP or TAR archives'),
+    'extract': (h.extract_handler, 'Extract ZIP or TAR archives'),
+    'archive_list': (archive_list_handler, 'List files in a ZIP or TAR archive'),
+    'download': (h.download_handler, 'Download a direct file URL'),
+    'done': (h.done_handler, 'Finish a merge or archive batch'),
+    'set_thumbnail': (h.set_thumbnail_handler, 'Save a permanent thumbnail'),
+    'show_thumbnail': (h.show_thumbnail_handler, 'View your thumbnail'),
+    'delete_thumbnail': (h.delete_thumbnail_handler, 'Remove your thumbnail'),
+    'stats': (h.stats_handler, 'Your completed jobs and recent tools'),
+    'storage': (h.storage_handler, 'File limits and lifetime usage'),
+    'about': (h.about_handler, 'About Video Studio'),
+    'generate_link': (h.generate_link_handler, 'Reply to a file to create a Telegram share link'),
+    'broadcast': (h.broadcast_handler, 'Admin: broadcast a message'),
+    'stats_all': (h.stats_all_handler, 'Admin: bot statistics'),
+}
+
+
+COMMANDS.update(UTILITY_COMMANDS)
+
+
+class VideoApplication(Application):
+    async def stop(self):
+        # PTB waits for create_task jobs on shutdown. Cancel ours first.
+        tasks = [data['task'] for data in self.user_data.values()
+                 if data.get('task') and not data['task'].done()]
+        broadcast = self.bot_data.get('broadcast_task')
+        if broadcast is not None and not broadcast.done():
+            tasks.append(broadcast)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await super().stop()
+
+
+async def private_chat_only(update, context):
+    """Compatibility alias for the new group-aware access guard."""
+    await access_guard(update, context)
+
+
+async def unknown_command(update, context):
+    await update.effective_message.reply_text('Unknown command. Open /menu or /help to see available tools.')
+
+
 async def error_handler(update, context):
-    """Handle errors"""
-    logger.error(f"Update {update} caused error {context.error}")
-    
-    if update and update.effective_message:
-        await update.effective_message.reply_text(
-            "❌ An error occurred while processing your request.\n"
-            "Please try again later."
-        )
+    logger.error('Update handler failed', exc_info=(type(context.error), context.error, context.error.__traceback__))
+    if not isinstance(update, Update) or not update.effective_message or isinstance(context.error, Forbidden):
+        return
+    if isinstance(context.error, RetryAfter):
+        text = 'Telegram is receiving too many requests. Wait a moment before trying again.'
+    elif isinstance(context.error, BadRequest):
+        text = 'Telegram rejected the action. Check the file, message or bot permissions before retrying.'
+    elif isinstance(context.error, NetworkError):
+        text = 'Telegram is temporarily unreachable. Check /status before retrying an upload.'
+    else:
+        text = 'That action could not finish. Use /status to check the job, or /help to see available commands.'
+    try:
+        await update.effective_message.reply_text(text)
+    except TelegramError:
+        logger.debug('Could not deliver the error message')
 
-async def post_init(application: Application):
-    """Initialize bot after startup"""
+
+async def post_init(application):
+    if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
+        raise RuntimeError('Install FFmpeg and ffprobe before starting the bot.')
     await db.connect()
-    logger.info("Bot started successfully!")
+    await start_portal(application)
+    private = ('start', 'menu', 'utilities', 'help', 'status', 'cancel', 'settings', 'compress',
+               'trim', 'merge', 'encode', 'resize', 'metadata', 'share', 'sharebatch', 'search', 'clouds')
+    groups = ('grouphelp', 'groupinfo', 'search', 'share', 'filter', 'filters', 'index',
+              'forcesub', 'ban', 'mute', 'unmute', 'pin', 'purge', 'id')
+    for scope, keys in ((BotCommandScopeAllPrivateChats(), private), (BotCommandScopeAllGroupChats(), groups)):
+        await application.bot.set_my_commands([BotCommand(key, COMMANDS[key][1]) for key in keys], scope=scope)
+    logger.info('Video Studio started')
 
-async def post_shutdown(application: Application):
-    """Cleanup after shutdown"""
+
+async def post_shutdown(application):
+    await stop_portal(application)
     await db.close()
-    logger.info("Bot shut down successfully!")
+
+
+def build_application():
+    builder = (Application.builder().application_class(VideoApplication).token(Config.BOT_TOKEN)
+               .concurrent_updates(False).connection_pool_size(16)
+               .read_timeout(120).write_timeout(120).post_init(post_init).post_shutdown(post_shutdown))
+    if Config.LOCAL_BOT_API:
+        builder = builder.base_url(Config.BOT_API_URL).base_file_url(Config.BOT_FILE_URL).local_mode(True)
+    application = builder.build()
+    application.add_handler(TypeHandler(Update, private_chat_only), group=-1)
+    for command, (handler, _) in COMMANDS.items():
+        application.add_handler(CommandHandler(command, handler))
+    application.add_handler(CallbackQueryHandler(feature_callback, pattern=r'^(lib:|captcha:|subscription:|hub:)'))
+    application.add_handler(CallbackQueryHandler(h.button_handler))
+    application.add_handler(InlineQueryHandler(inline_handler))
+    application.add_handler(ChatJoinRequestHandler(join_request_handler))
+    application.add_handler(MessageHandler(filters.COMMAND, unknown_command))
+    application.add_handler(MessageHandler(filters.VIDEO | filters.PHOTO | filters.AUDIO | filters.Document.ALL,
+                                           h.media_handler))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, h.text_handler))
+    application.add_error_handler(error_handler)
+    return application
+
 
 def main():
-    """Main function to start the bot"""
-    if not Config.BOT_TOKEN:
-        logger.error("BOT_TOKEN not found! Please set it in .env file")
-        return
-    
-    # Create application
-    application = Application.builder().token(Config.BOT_TOKEN).build()
-    
-    # Add handlers
-    # Basic commands
-    application.add_handler(CommandHandler("start", start_handler))
-    application.add_handler(CommandHandler("help", help_handler))
-    application.add_handler(CommandHandler("stats", stats_handler))
-    application.add_handler(CommandHandler("about", about_handler))
-    application.add_handler(CommandHandler("broadcast", broadcast_handler))
-    application.add_handler(CommandHandler("stats_all", stats_all_handler))
-    
-    # Video processing commands
-    application.add_handler(CommandHandler("compress", compress_handler))
-    application.add_handler(CommandHandler("trim", trim_handler))
-    application.add_handler(CommandHandler("merge", merge_handler))
-    application.add_handler(CommandHandler("rename", rename_handler))
-    application.add_handler(CommandHandler("encode", encode_handler))
-    application.add_handler(CommandHandler("screenshot", screenshot_handler))
-    application.add_handler(CommandHandler("metadata", metadata_handler))
-    application.add_handler(CommandHandler("extract_audio", extract_audio_handler))
-    application.add_handler(CommandHandler("extract_subs", extract_subs_handler))
-    application.add_handler(CommandHandler("add_watermark", add_watermark_handler))
-    application.add_handler(CommandHandler("storage", storage_handler))
-    
-    # Thumbnail commands
-    application.add_handler(CommandHandler("set_thumbnail", set_thumbnail_handler))
-    application.add_handler(CommandHandler("show_thumbnail", show_thumbnail_handler))
-    application.add_handler(CommandHandler("delete_thumbnail", delete_thumbnail_handler))
-    
-    # Archive and download commands
-    application.add_handler(CommandHandler("archive", archive_handler))
-    application.add_handler(CommandHandler("extract", extract_handler))
-    application.add_handler(CommandHandler("download", download_handler))
-    application.add_handler(CommandHandler("generate_link", generate_link_handler))
-    application.add_handler(CommandHandler("done", done_handler))
-    
-    # Message handlers
-    application.add_handler(MessageHandler(filters.VIDEO, video_handler))
-    application.add_handler(MessageHandler(filters.PHOTO, photo_handler))
-    application.add_handler(MessageHandler(filters.Document.ALL, document_handler))
-    
-    # Callback query handler for inline buttons
-    application.add_handler(CallbackQueryHandler(button_handler))
-    
-    # Error handler
-    application.add_error_handler(error_handler)
-    
-    # Post init and shutdown
-    application.post_init = post_init
-    application.post_shutdown = post_shutdown
-    
-    # Start bot
-    logger.info("Starting bot...")
-    application.run_polling(allowed_updates=["message", "callback_query"])
+    if not Config.BOT_TOKEN or Config.BOT_TOKEN == 'your_bot_token_here':
+        raise SystemExit('Set BOT_TOKEN in .env before starting the bot.')
+    build_application().run_polling(
+        allowed_updates=['message', 'callback_query', 'inline_query', 'chat_join_request', 'channel_post'])
 
-if __name__ == "__main__":
+
+if __name__ == '__main__':
     main()

@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   mongodb:
     image: mongo:7.0
@@ -9,8 +7,11 @@ services:
       MONGO_INITDB_DATABASE: video_editor_bot
     volumes:
       - mongodb_data:/data/db
-    ports:
-      - "27017:27017"
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand({ping: 1}).ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
     networks:
       - bot_network
 
@@ -23,11 +24,15 @@ services:
     environment:
       - MONGODB_URI=mongodb://mongodb:27017
     depends_on:
-      - mongodb
+      mongodb:
+        condition: service_healthy
     volumes:
       - ./downloads:/app/downloads
       - ./uploads:/app/uploads
       - ./logs:/app/logs
+    # Optional personal-account portal. Terminate HTTPS at a reverse proxy.
+    ports:
+      - "127.0.0.1:8080:8080"
     networks:
       - bot_network
 

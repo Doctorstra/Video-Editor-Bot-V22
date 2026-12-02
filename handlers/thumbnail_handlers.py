@@ -1,53 +1,35 @@
-"""
-Thumbnail handlers
-"""
-from telegram import Update
-from telegram.ext import ContextTypes
+"""Explicit thumbnail setup; ordinary photos never change preferences."""
+import time
+import uuid
 from database import db
-import logging
+from handlers.ui import controls
+from handlers.workflows import can_start, media_handler
 
-logger = logging.getLogger(__name__)
 
-async def set_thumbnail_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /set_thumbnail command"""
-    await update.message.reply_text(
-        "🖼️ **Set Permanent Thumbnail**\n\n"
-        "Send me an image to set as your permanent thumbnail.\n"
-        "This thumbnail will be used for all your videos."
-    )
+async def set_thumbnail_handler(update, context):
+    if not await can_start(update, context):
+        return
+    context.user_data['session'] = {'action': 'thumbnail', 'id': uuid.uuid4().hex,
+                                    'created': time.monotonic(), 'step': 'attachment', 'files': []}
+    await update.effective_message.reply_text(
+        '🖼 Send a photo or PNG/JPG document. I will resize it for use on future video and document outputs.',
+        reply_markup=controls(context.user_data['session']))
 
-async def show_thumbnail_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /show_thumbnail command"""
-    user_id = update.effective_user.id
-    thumbnail_id = await db.get_thumbnail(user_id)
-    
-    if thumbnail_id:
-        await update.message.reply_photo(
-            photo=thumbnail_id,
-            caption="🖼️ Your current permanent thumbnail"
-        )
+
+async def show_thumbnail_handler(update, context):
+    thumbnail = await db.get_thumbnail(update.effective_user.id)
+    if thumbnail:
+        await update.effective_message.reply_photo(photo=thumbnail, caption='🖼 Your permanent thumbnail')
     else:
-        await update.message.reply_text(
-            "You don't have a permanent thumbnail set.\n"
-            "Use /set_thumbnail to set one!"
-        )
+        await update.effective_message.reply_text('No thumbnail saved. Use /set_thumbnail to add one.')
 
-async def delete_thumbnail_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /delete_thumbnail command"""
-    user_id = update.effective_user.id
-    await db.delete_thumbnail(user_id)
-    await update.message.reply_text("✅ Permanent thumbnail deleted!")
 
-async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle incoming photos for thumbnail"""
-    user_id = update.effective_user.id
-    photo = update.message.photo[-1]  # Get highest resolution
-    
-    # Save thumbnail
-    await db.save_thumbnail(user_id, photo.file_id)
-    
-    await update.message.reply_text(
-        "✅ Permanent thumbnail saved!\n\n"
-        "This will be used for all your videos.\n"
-        "Use /show_thumbnail to view it or /delete_thumbnail to remove it."
-    )
+async def delete_thumbnail_handler(update, context):
+    if context.user_data.get('session', {}).get('action') == 'thumbnail':
+        await update.effective_message.reply_text('Finish or cancel thumbnail setup before removing the saved thumbnail.')
+        return
+    await db.delete_thumbnail(update.effective_user.id)
+    await update.effective_message.reply_text('✅ Permanent thumbnail removed.')
+
+
+photo_handler = media_handler

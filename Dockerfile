@@ -3,7 +3,7 @@ FROM python:3.11-slim
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
     ffmpeg \
-    wget \
+    rclone \
     && rm -rf /var/lib/apt/lists/*
 
 # Set working directory
@@ -16,7 +16,10 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
-COPY . .
+COPY bot.py config.py database.py test_setup.py ./
+COPY handlers/ ./handlers/
+COPY services/ ./services/
+COPY utils/ ./utils/
 
 # Create necessary directories
 RUN mkdir -p downloads uploads logs

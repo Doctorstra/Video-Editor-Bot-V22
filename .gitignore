@@ -27,6 +27,8 @@ env/
 
 # Environment Variables
 .env
+.env.*
+!.env.example
 
 # IDEs
 .vscode/
@@ -49,3 +51,5 @@ logs/
 # Temporary files
 *.tmp
 *.log
+
+.venv/
